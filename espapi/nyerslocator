@@ -1,0 +1,227 @@
+# file: rssi_api_dynamic.py
+import asyncio
+import numpy as np
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse, HTMLResponse
+from contextlib import asynccontextmanager
+import requests, threading, time, re, statistics
+
+# --- Globális változók ---
+RSSI_VALUES = [999, 999, 999]
+ANCHORS = [(0, 0), (3, 0), (2.5, 3)]
+#latest_position = {"x": 0, "y": 0, "distances": [], "rssi": []}
+HISTORY = []           # az utolsó mérések listája (pl. 20 elem)
+STOP_FLAG = False
+
+# --- Paraméterek ---
+URL = "http://192.168.43.30/data"
+INTERVAL = 2           # másodpercenkénti frissítés
+HISTORY_LEN = 5      # hány értéket tartson meg a stabilitás méréséhez
+MIN_VALID = -120
+MAX_VALID = -2
+
+def rssi_to_distance(rssi, A=-50, n=10):
+    return 10 ** ((A - rssi) / (10 * n))
+
+def trilateration(p1, p2, p3, r1, r2, r3):
+    A = 2 * (p2[0] - p1[0])
+    B = 2 * (p2[1] - p1[1])
+    C = r1**2 - r2**2 - p1[0]**2 + p2[0]**2 - p1[1]**2 + p2[1]**2
+    D = 2 * (p3[0] - p2[0])
+    E = 2 * (p3[1] - p2[1])
+    F = r2**2 - r3**2 - p2[0]**2 + p3[0]**2 - p2[1]**2 + p3[1]**2
+    x = (C * E - F * B) / (E * A - B * D)
+    y = (C * D - A * F) / (B * D - A * E)
+   
+    return x, y
+    
+
+def compute_stability_factor():
+    """
+    A stabilitás mértékét számolja ki: minél nagyobb a szórás, annál erősebb a smoothing.
+    0.0 → stabil jel, 1.0 → kaotikus jel
+    """
+    if len(HISTORY) < 5:
+        return 0.5  # induláskor közepes érték
+    flat = [v for sublist in HISTORY for v in sublist if v != 999]
+    if not flat:
+        return 0.5
+    stdev = statistics.pstdev(flat)
+    # Szórás alapján skálázzuk 0–1 közé (pl. 0..10 dB → 0–1)
+    return min(stdev / 10.0, 1.0)
+
+
+def smooth_values(old, new, dynamic_factor):
+    """
+    Dinamikus smoothing: a változások mértékétől függően tompítja a frissítést.
+    - dynamic_factor: 0 = stabil (gyors követés)
+                      1 = instabil (erős szűrés)
+    """
+    filtered = []
+    # Alap smooth erősség (min. 0.1, max. 0.9)
+    alpha = 0.1 + 0.8 * dynamic_factor
+
+    for i in range(len(new)):
+        n = new[i]
+        o = old[i]
+
+        # Hibás értékek kiszűrése
+        if n == 0 or n < MIN_VALID or n > MAX_VALID:
+            filtered.append(o)
+            continue
+
+        # Első érvényes érték
+        if o == 999:
+            filtered.append(n)
+            continue
+
+        # Súlyozott mozgóátlag jellegű szűrés
+        val = int(o + (n - o) * (1 - alpha))
+        filtered.append(val)
+
+    return filtered
+
+
+def fetch_rssi_loop():
+    """Háttérfolyamat: folyamatos RSSI lekérés és dinamikus szűrés"""
+    global RSSI_VALUES, STOP_FLAG, HISTORY
+
+    while not STOP_FLAG:
+        try:
+            resp = requests.get(URL, timeout=5)
+            resp.raise_for_status()
+            text = resp.text.strip()
+            numbers = re.findall(r"-?\d+", text)
+            if len(numbers) >= 3:
+                new_values = [int(n) for n in numbers[:3]]
+                # stabilitás kiszámítása
+                stability = compute_stability_factor()
+                RSSI_VALUES = smooth_values(RSSI_VALUES, new_values, stability)
+                HISTORY.append(RSSI_VALUES.copy())
+                if len(HISTORY) > HISTORY_LEN:
+                    HISTORY.pop(0)
+                print(f"RSSI: {RSSI_VALUES} | stabilitás: {stability:.2f}")
+
+            distances = [rssi_to_distance(v) for v in RSSI_VALUES]
+            x, y = trilateration(ANCHORS[0], ANCHORS[1], ANCHORS[2], *distances)
+            print (f" Koordinatak:{x,y}")
+            global latest_position 
+            latest_position = {"x": round(x,2), "y": round(y,2), "distances": distances, "rssi": RSSI_VALUES}
+
+        except Exception as e:
+            print("⚠️ Hiba a lekérésben:", e)
+        time.sleep(INTERVAL)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """FastAPI életcikluskezelés"""
+    global STOP_FLAG
+    STOP_FLAG = False
+    thread = threading.Thread(target=fetch_rssi_loop, daemon=True)
+    thread.start()
+    print("✅ Háttérfolyamat elindult...")
+    try:
+        yield
+    finally:
+        STOP_FLAG = True
+        print("🛑 Háttérfolyamat leállt.")
+
+
+app = FastAPI(title="Dinamikus RSSI API", lifespan=lifespan)
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    html = """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <title>RSSI Position Tracker</title>
+      <style>
+        body { background: #111; color: white; text-align: center; font-family: sans-serif; }
+        canvas { background: #222; margin-top: 20px; border: 1px solid #555; }
+      </style>
+    </head>
+    <body>
+      <h1>Real-time 3-Anchor RSSI Tracker</h1>
+      <canvas id="map" width="600" height="500"></canvas>
+      <div id="info"></div>
+      <script>
+        const canvas = document.getElementById("map");
+        const ctx = canvas.getContext("2d");
+        const anchors = [[0,0],[5,0],[2.5,4.0]];
+        const scale = 100; // 1 m = 100 px
+
+        function drawAnchors() {
+            ctx.fillStyle = "orange";
+            ctx.font = "16px sans-serif";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "bottom";
+
+            for (let i = 0; i < anchors.length; i++) {
+                let [x, y] = anchors[i];
+                const px = x * scale + 50;
+                const py = canvas.height - (y * scale + 50);
+                // Anchor pont
+                ctx.beginPath();
+                ctx.arc(px, py, 8, 0, 2 * Math.PI);
+                ctx.fill();
+                // Anchor név
+                ctx.fillText("A" + (i + 1), px, py - 12);
+            }
+        }
+
+
+        async function draw() {
+          const res = await fetch('/data');
+          const data = await res.json();
+
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          drawAnchors();
+
+          // mozgó pont
+          ctx.beginPath();
+          ctx.arc(data.x*scale+50, canvas.height-(data.y*scale+50), 8, 0, 2*Math.PI);
+          ctx.fillStyle = "lime";
+          ctx.fill();
+
+          // infó kiírás
+          document.getElementById("info").innerHTML =
+            `<b>RSSI:</b> ${data.rssi.join(', ')} | 
+             <b>Távolságok (m):</b> ${data.distances.join(', ')} |
+             <b>Pozíció:</b> (${data.x}, ${data.y})`;
+        }
+
+        setInterval(draw, 1000);
+      </script>
+    </body>
+    </html>
+    """
+    return HTMLResponse(content=html)
+
+@app.get("/data")
+async def get_data():
+    return JSONResponse(latest_position)
+
+@app.get("/rssi")
+def get_rssi():
+    """Aktuális szűrt RSSI értékek"""
+    return JSONResponse({"rssi": RSSI_VALUES})
+
+
+@app.get("/status")
+def get_status():
+    """Stabilitási állapot és paraméterek"""
+    stability = compute_stability_factor()
+    return {
+        "rssi": RSSI_VALUES,
+        "stability": round(stability, 2),
+        "history_len": len(HISTORY),
+        "interval": INTERVAL
+    }
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port="5005")
